@@ -21,7 +21,7 @@ python3 --version
 
 ## Cookies 配置
 
-小红书需要登录态才能获取帖子详情。Cookies 保存在 `~/cookies.json`。
+小红书需要登录态才能获取帖子详情。Cookies 保存在 `~/cookies-xhs.json`。（与知乎的 `~/cookies-zhihu.json` 区分）
 
 ### 首次设置（约 30 秒）
 
@@ -39,7 +39,7 @@ copy(JSON.stringify(document.cookie.split('; ').map(c => {
 })))
 ```
 
-4. 把剪贴板内容发给机器人（直接粘贴即可），机器人会保存到 `~/cookies.json`
+4. 把剪贴板内容发给机器人（直接粘贴即可），机器人会保存到 `~/cookies-xhs.json`
 
 ### Cookies 过期
 
@@ -90,7 +90,7 @@ python3 "$SKILL_DIR/xhs_fetch.py" "<小红书链接>" [输出目录]
 
 | 错误 | 原因 | 解决 |
 |------|------|------|
-| `NO_COOKIES` | ~/cookies.json 不存在 | 引导用户设置 cookies |
+| `NO_COOKIES` | ~/cookies-xhs.json 不存在 | 引导用户设置 cookies |
 | `COOKIES_EXPIRED` | 请求被重定向到登录页 | 引导用户重新导出 cookies |
 | `FETCH_FAILED` | 网络错误 | 重试一次 |
 | `PARSE_FAILED` | 页面结构变化 | 报告错误 |

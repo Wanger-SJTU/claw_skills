@@ -1,511 +1,290 @@
 #!/usr/bin/env python3
 """
-抓取知乎内容（专栏文章、问答回答、收藏夹），保存为 Markdown。
+知乎内容抓取 - CDP浏览器版
+支持单篇文章抓取和收藏夹批量同步
+
 用法:
-  python3 zhihu_fetch.py <知乎链接> [输出目录] [--download-images]
-  python3 zhihu_fetch.py --collection <收藏夹ID或链接> [输出目录] [--download-images]
+  单篇: python3 zhihu_fetch.py <url>
+  收藏: python3 zhihu_fetch.py --collection "收藏夹名称"
+  列出收藏夹: python3 zhihu_fetch.py --list
 """
-import json
-import os
-import re
-import sys
-import time
-import urllib.request
-import urllib.parse
-import urllib.error
-import ssl
+import websocket, json, time, re, os, sys, urllib.request
 from datetime import datetime
-from html.parser import HTMLParser
 
+# ========== 配置 ==========
+CDP_BROWSER = 'ws://127.0.0.1:9222/devtools/browser/5fb986d5-8c24-459e-bb0b-52d6c729793d'
+COOKIES_PATH = os.path.expanduser('~/cookies-zhihu.json')
+OUTPUT_BASE = os.path.expanduser('~/codes/collections/zhihu')
 
-COOKIES_PATH = os.path.expanduser("~/cookies-zhihu.json")
-DEFAULT_OUTPUT_DIR = os.path.expanduser("~/zhihu-notes")
-SYNC_RECORD_PATH = os.path.expanduser("~/zhihu-notes/.sync-record.json")
-UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+# 收藏夹名称→ID 映射（通过 API 发现）
+COLLECTION_MAP = {
+    '我的收藏':       '735316727',
+    '体系结构':       '748264240',
+    'AgentCLI':      '997407004',
+    'LLM&SD':       '918018050',
+    '面试':           '998620770',
+    '有趣的东西':     '98813242',
+    '再入门系列':     '99879178',
+    '学习':           '120372715',
+    '有用的方向思考': '290303825',
+    '相机算法相关':   '441784987',
+    '摄影':          '983132250',
+    'AI infra':      '977649551',
+    'tvm':           '819468788',
+    '编程向':         '104952719',
+    'ISP&计算摄影':   '935996897',
+    'dl论文':        '369167380',
+    '走向cs':        '117821719',
+    '神话源起':       '236298516',
+    '投资学习':       '774806875',
+    '模型部署那些事': '633642529',
+    '优化':           '664273183',
+    '抽象思考':      '824683279',
+    '故事':          '922698241',
+    '饮食':          '915518165',
+    '硬件':           '824683933',
+    '机器学习！':     '127105308',
+    '安全':          '831480954',
+    'cc':            '116719403',
+    '笔试面试':       '241495232',
+    '哪天有房子呢':   '111398547',
+    '注销':          '297416288',
+}
+# ========== 配置 ==========
 
-# SSL context that doesn't verify certs (for some environments)
-SSL_CTX = ssl.create_default_context()
-SSL_CTX.check_hostname = False
-SSL_CTX.verify_mode = ssl.CERT_NONE
+def sanitize(title, max_len=50):
+    title = re.sub(r'[<>:"/\\|?*\n\r]', '_', title)
+    return title[:max_len].strip()
 
-
-def load_cookies():
-    """Load cookies, return cookie string or None."""
+def get_cookies_str():
     if not os.path.exists(COOKIES_PATH):
-        return None
-    try:
-        with open(COOKIES_PATH) as f:
-            cookies = json.load(f)
-        if isinstance(cookies, str):
-            return cookies
-        if isinstance(cookies, list):
-            return "; ".join(f"{c['name']}={c['value']}" for c in cookies)
-        return None
-    except Exception:
-        return None
+        return ''
+    with open(COOKIES_PATH) as f:
+        cookies = json.load(f)
+    if isinstance(cookies, str):
+        return cookies
+    return '; '.join(f"{c['name']}={c['value']}" for c in cookies)
 
+def api_get(url):
+    req = urllib.request.Request(url, headers={
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36',
+        'Cookie': get_cookies_str(),
+        'X-Api-Version': '3.0.91',
+    })
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read().decode('utf-8'))
 
-def fetch_url(url, cookie_str=None):
-    """Fetch URL content, return (html, final_url)."""
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    if cookie_str:
-        req.add_header("Cookie", cookie_str)
-    try:
-        resp = urllib.request.urlopen(req, context=SSL_CTX, timeout=30)
-        return resp.read().decode("utf-8", errors="replace"), resp.url
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            print("ERROR:ARTICLE_NOT_FOUND", file=sys.stderr)
-            sys.exit(1)
-        raise
-
-
-def resolve_redirect(url):
-    """Follow short URL redirects."""
-    if "xhslink.com" in url or "link.zhihu.com" in url:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            resp = urllib.request.urlopen(req, context=SSL_CTX, timeout=15)
-            return resp.url
-        except Exception:
-            pass
-    return url
-
-
-class HTMLToMarkdown(HTMLParser):
-    """Simple HTML to Markdown converter."""
-
-    def __init__(self):
-        super().__init__()
-        self.result = []
-        self.tag_stack = []
-        self.list_depth = 0
-        self.in_pre = False
-        self.in_code = False
-        self.skip = False
-
-    def handle_starttag(self, tag, attrs):
-        attrs_dict = dict(attrs)
-        self.tag_stack.append(tag)
-
-        if tag in ("script", "style", "noscript"):
-            self.skip = True
-            return
-        if tag == "h1":
-            self.result.append("\n# ")
-        elif tag == "h2":
-            self.result.append("\n## ")
-        elif tag == "h3":
-            self.result.append("\n### ")
-        elif tag == "h4":
-            self.result.append("\n#### ")
-        elif tag == "p":
-            self.result.append("\n\n")
-        elif tag == "br":
-            self.result.append("\n")
-        elif tag == "strong" or tag == "b":
-            self.result.append("**")
-        elif tag == "em" or tag == "i":
-            self.result.append("*")
-        elif tag == "blockquote":
-            self.result.append("\n> ")
-        elif tag == "code":
-            self.in_code = True
-            self.result.append("`")
-        elif tag == "pre":
-            self.in_pre = True
-            self.result.append("\n```\n")
-        elif tag == "img":
-            src = attrs_dict.get("data-original") or attrs_dict.get("data-actualsrc") or attrs_dict.get("src", "")
-            alt = attrs_dict.get("alt", "")
-            if src:
-                self.result.append(f"\n![{alt}]({src})\n")
-        elif tag == "a":
-            self.result.append("[")
-        elif tag == "li":
-            indent = "  " * self.list_depth
-            self.result.append(f"\n{indent}- ")
-        elif tag in ("ul", "ol"):
-            self.list_depth += 1
-        elif tag == "hr":
-            self.result.append("\n---\n")
-        elif tag == "figure":
-            pass
-        elif tag == "figcaption":
-            self.result.append("\n")
-
-    def handle_endtag(self, tag):
-        if self.tag_stack and self.tag_stack[-1] == tag:
-            self.tag_stack.pop()
-
-        if tag in ("script", "style", "noscript"):
-            self.skip = False
-            return
-        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            self.result.append("\n")
-        elif tag == "strong" or tag == "b":
-            self.result.append("**")
-        elif tag == "em" or tag == "i":
-            self.result.append("*")
-        elif tag == "code":
-            self.in_code = False
-            self.result.append("`")
-        elif tag == "pre":
-            self.in_pre = False
-            self.result.append("\n```\n")
-        elif tag == "a":
-            self.result.append("]")
-        elif tag in ("ul", "ol"):
-            self.list_depth = max(0, self.list_depth - 1)
-
-    def handle_data(self, data):
-        if self.skip:
-            return
-        self.result.append(data)
-
-    def handle_entityref(self, name):
-        entities = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "nbsp": " "}
-        self.result.append(entities.get(name, f"&{name};"))
-
-    def get_markdown(self):
-        text = "".join(self.result)
-        # Clean up excessive newlines
-        text = re.sub(r'\n{3,}', '\n\n', text)
-        return text.strip()
-
-
-def html_to_markdown(html):
-    """Convert HTML fragment to Markdown."""
-    parser = HTMLToMarkdown()
-    parser.feed(html)
-    return parser.get_markdown()
-
-
-def extract_json_from_html(html, key="initialData"):
-    """Extract embedded JSON from HTML page."""
-    # Try initialData
-    patterns = [
-        r'<script\s+id="js-initialData"[^>]*>(.*?)</script>',
-        r'window\.__INITIAL_STATE__\s*=\s*({.*?});',
-        r'"initialData"\s*:\s*({.*?})\s*[,;]',
-    ]
-    for pattern in patterns:
-        m = re.search(pattern, html, re.DOTALL)
-        if m:
-            try:
-                return json.loads(m.group(1))
-            except json.JSONDecodeError:
-                continue
-    return None
-
-
-def parse_zhuanlan_article(html, url):
-    """Parse a zhuanlan (column) article."""
-    data = extract_json_from_html(html)
-    if data:
-        try:
-            article = data.get("initialState", {}).get("entities", {}).get("articles", {})
-            if article:
-                art = list(article.values())[0]
-                title = art.get("title", "Untitled")
-                content = art.get("content", "")
-                author = art.get("author", {}).get("name", "")
-                created = art.get("created", 0)
-                voteup = art.get("voteupCount", 0)
-                date_str = datetime.fromtimestamp(created).strftime("%Y-%m-%d") if created else ""
-                return {
-                    "title": title,
-                    "content_html": content,
-                    "author": author,
-                    "date": date_str,
-                    "url": url,
-                    "type": "专栏文章",
-                    "voteup": voteup,
-                }
-        except Exception:
-            pass
-
-    # Fallback: parse HTML directly
-    title_m = re.search(r'<h1[^>]*class="Post-Title"[^>]*>(.*?)</h1>', html, re.DOTALL)
-    title = title_m.group(1).strip() if title_m else "Untitled"
-
-    content_m = re.search(r'<div[^>]*class="Post-RichTextContainer[^"]*"[^>]*>(.*?)</div>\s*(?:<div|<button|$)', html, re.DOTALL)
-    if not content_m:
-        content_m = re.search(r'<div[^>]*class="RichText[^"]*"[^>]*>(.*?)</div>', html, re.DOTALL)
-    content_html = content_m.group(1) if content_m else ""
-
-    author_m = re.search(r'<meta\s+name="author"\s+content="([^"]*)"', html)
-    author = author_m.group(1) if author_m else ""
-
-    date_m = re.search(r'<time[^>]*datetime="([^"]*)"', html)
-    date_str = date_m.group(1)[:10] if date_m else ""
-
-    return {
-        "title": title, "content_html": content_html, "author": author,
-        "date": date_str, "url": url, "type": "专栏文章", "voteup": 0,
-    }
-
-
-def parse_answer(html, url):
-    """Parse a question answer."""
-    data = extract_json_from_html(html)
-    if data:
-        try:
-            answers = data.get("initialState", {}).get("entities", {}).get("answers", {})
-            if answers:
-                ans = list(answers.values())[0]
-                title = ans.get("question", {}).get("title", "Untitled") if isinstance(ans.get("question"), dict) else "Untitled"
-                content = ans.get("content", "")
-                author = ans.get("author", {}).get("name", "")
-                created = ans.get("createdTime", 0)
-                voteup = ans.get("voteupCount", 0)
-                date_str = datetime.fromtimestamp(created).strftime("%Y-%m-%d") if created else ""
-                return {
-                    "title": title, "content_html": content, "author": author,
-                    "date": date_str, "url": url, "type": "问答回答", "voteup": voteup,
-                }
-        except Exception:
-            pass
-
-    # Fallback
-    title_m = re.search(r'<h1[^>]*class="QuestionHeader-title"[^>]*>(.*?)</h1>', html, re.DOTALL)
-    title = re.sub(r'<[^>]+>', '', title_m.group(1)).strip() if title_m else "Untitled"
-
-    content_m = re.search(r'<div[^>]*class="RichContent-inner[^"]*"[^>]*>(.*?)</div>', html, re.DOTALL)
-    content_html = content_m.group(1) if content_m else ""
-
-    author_m = re.search(r'<meta\s+name="author"\s+content="([^"]*)"', html)
-    author = author_m.group(1) if author_m else ""
-
-    return {
-        "title": title, "content_html": content_html, "author": author,
-        "date": "", "url": url, "type": "问答回答", "voteup": 0,
-    }
-
-
-def fetch_collection_page(collection_id, offset=0, cookie_str=None):
-    """Fetch one page of a collection via API."""
-    api_url = f"https://www.zhihu.com/api/v4/collections/{collection_id}/items?offset={offset}&limit=20"
-    req = urllib.request.Request(api_url, headers={"User-Agent": UA})
-    if cookie_str:
-        req.add_header("Cookie", cookie_str)
-    req.add_header("Accept", "application/json")
-    try:
-        resp = urllib.request.urlopen(req, context=SSL_CTX, timeout=30)
-        return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        if e.code == 401:
-            print("ERROR:COOKIES_EXPIRED", file=sys.stderr)
-            sys.exit(1)
-        return None
-
-
-def fetch_collection_items(collection_id, cookie_str=None):
-    """Fetch all items from a collection, yielding (url, type) tuples."""
+def get_collection_items(collection_id):
+    items = []
     offset = 0
     while True:
-        data = fetch_collection_page(collection_id, offset, cookie_str)
-        if not data or not data.get("data"):
-            break
-        for item in data["data"]:
-            content = item.get("content", {})
-            ctype = content.get("type", "")
-            if ctype == "answer":
-                qid = content.get("question", {}).get("id", "")
-                aid = content.get("id", "")
+        url = f'https://api.zhihu.com/collections/{collection_id}/items?offset={offset}&limit=20'
+        data = api_get(url)
+        for item in data.get('data', []):
+            c = item.get('content', {})
+            ct = c.get('type', '')
+            if ct == 'article':
+                items.append({'type': 'article', 'id': c['id'],
+                              'title': c.get('title', c.get('excerpt_title', '?'))})
+            elif ct == 'answer':
+                qid = c.get('question', {}).get('id', '')
+                aid = c.get('id', '')
                 if qid and aid:
-                    yield f"https://www.zhihu.com/question/{qid}/answer/{aid}", "answer"
-            elif ctype == "article":
-                aid = content.get("id", "")
-                if aid:
-                    yield f"https://zhuanlan.zhihu.com/p/{aid}", "article"
-        if data.get("paging", {}).get("is_end", True):
+                    items.append({'type': 'answer', 'qid': qid, 'aid': aid,
+                                  'title': f'Answer-{aid}'})
+        if data.get('paging', {}).get('is_end'):
             break
         offset += 20
-        time.sleep(1.5)
+        time.sleep(0.5)
+    return items
 
-
-def download_image(url, save_dir):
-    """Download image to local path, return local path."""
-    if not url or url.startswith("data:"):
-        return url
-    try:
-        os.makedirs(save_dir, exist_ok=True)
-        ext = os.path.splitext(urllib.parse.urlparse(url).path)[1] or ".jpg"
-        if ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"):
-            ext = ".jpg"
-        fname = hashlib.md5(url.encode()).hexdigest()[:12] + ext
-        fpath = os.path.join(save_dir, fname)
-        if not os.path.exists(fpath):
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, context=SSL_CTX, timeout=30) as resp:
-                with open(fpath, "wb") as f:
-                    f.write(resp.read())
-        return fpath
-    except Exception:
-        return url
-
-
-def load_sync_record():
-    """Load sync record (set of already fetched URLs)."""
-    if os.path.exists(SYNC_RECORD_PATH):
+def list_collections():
+    """列出所有收藏夹"""
+    collections = []
+    for offset in [0, 20]:
+        url = f'https://api.zhihu.com/people/wang-er-90-86/collections?limit=20&offset={offset}'
         try:
-            with open(SYNC_RECORD_PATH) as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+            data = api_get(url)
+            for c in data.get('data', []):
+                collections.append({
+                    'id': str(c['id']),
+                    'title': c['title'],
+                    'count': c.get('item_count', 0)
+                })
+        except Exception as e:
+            print(f"获取失败: {e}")
+    collections.sort(key=lambda x: x['title'])
+    print(f"共 {len(collections)} 个收藏夹:\n")
+    print(f"  {'ID':>12} | {'篇数':>4} | 名称")
+    print('  ' + '-' * 40)
+    for c in collections:
+        print(f"  {c['id']:>12} | {c['count']:>4} | {c['title']}")
+    print("\n使用方法:")
+    print(f"  python3 zhihu_fetch.py --collection \"体系结构\"")
+    print(f"  python3 zhihu_fetch.py --collection \"LLM&SD\"")
 
+def fetch_via_cdp(browser_ws, url):
+    """用CDP打开URL并提取正文"""
+    def bsend(msg):
+        browser_ws.send(json.dumps(msg))
+        try:
+            return json.loads(browser_ws.recv())
+        except:
+            return {}
 
-def save_sync_record(record):
-    """Save sync record."""
-    os.makedirs(os.path.dirname(SYNC_RECORD_PATH), exist_ok=True)
-    with open(SYNC_RECORD_PATH, "w") as f:
-        json.dump(record, f, ensure_ascii=False, indent=2)
+    r = bsend({'id': 1, 'method': 'Target.createTarget', 'params': {'url': url}})
+    tab_id = r.get('result', {}).get('targetId', '')
+    if not tab_id:
+        return None
 
+    tab_ws = None
+    try:
+        tab_ws = websocket.create_connection(
+            f'ws://127.0.0.1:9222/devtools/page/{tab_id}',
+            suppress_raise=True, sock_opt=(None, None, 8192)
+        )
+        def tsend(msg):
+            tab_ws.send(json.dumps(msg))
+            try:
+                return json.loads(tab_ws.recv())
+            except:
+                return {}
 
-def save_article(article, output_dir, download_images=False):
-    """Save article to markdown file."""
+        for _ in range(15):
+            time.sleep(2)
+            r = tsend({'id': 1, 'method': 'Runtime.evaluate',
+                       'params': {'expression': 'document.readyState', 'returnByValue': True}})
+            if r.get('result', {}).get('result', {}).get('value') == 'complete':
+                break
+
+        r = tsend({'id': 2, 'method': 'Runtime.evaluate',
+                   'params': {'expression': 'document.title', 'returnByValue': True}})
+        title = (r.get('result', {}).get('result', {}).get('value', '') or '').replace(' - 知乎', '').strip()
+
+        r = tsend({'id': 3, 'method': 'Runtime.evaluate',
+                   'params': {'expression': 'document.body.innerText', 'returnByValue': True}})
+        content = (r.get('result', {}).get('result', {}).get('value', '') or '')
+
+        return {'title': title, 'content': content}
+
+    finally:
+        if tab_ws:
+            tab_ws.close()
+        bsend({'id': 998, 'method': 'Target.closeTarget', 'params': {'targetId': tab_id}})
+
+def fetch_single(url, output_dir=None):
+    """抓取单篇文章"""
+    # 解析URL
+    article_id = re.search(r'zhihu\.com/p/(\d+)', url)
+    answer = re.search(r'zhihu\.com/question/(\d+)/answer/(\d+)', url)
+    if article_id:
+        fetch_url = f'https://zhuanlan.zhihu.com/p/{article_id.group(1)}'
+        fname_id = article_id.group(1)
+    elif answer:
+        fetch_url = f'https://www.zhihu.com/question/{answer.group(1)}/answer/{answer.group(2)}'
+        fname_id = answer.group(2)
+    else:
+        print("ERROR:PARSE_FAILED - 无法解析URL")
+        return
+
+    output_dir = output_dir or os.path.join(OUTPUT_BASE, '我的收藏')
     os.makedirs(output_dir, exist_ok=True)
 
-    md_content = html_to_markdown(article["content_html"])
+    print(f"抓取: {fetch_url}")
+    browser = websocket.create_connection(CDP_BROWSER, suppress_raise=True)
+    result = fetch_via_cdp(browser, fetch_url)
+    browser.close()
 
-    if download_images:
-        img_dir = os.path.join(output_dir, "images")
-        import hashlib
-        def replace_img(match):
-            alt, url = match.group(1), match.group(2)
-            local = download_image(url, img_dir)
-            return f"![{alt}]({local})"
-        md_content = re.sub(r'!\[([^\]]*)\]\(([^)]+)\)', replace_img, md_content)
+    if not result or not result['content'] or len(result['content']) < 100:
+        print("ERROR:FETCH_FAILED - 内容获取失败")
+        return
 
-    # Build filename
-    date_prefix = article.get("date", datetime.now().strftime("%Y-%m-%d"))
-    safe_title = re.sub(r'[\\/:*?"<>|]', '', article["title"])[:60].strip()
-    if not safe_title:
-        safe_title = "untitled"
-    filename = f"{date_prefix} {safe_title}.md"
-    filepath = os.path.join(output_dir, filename)
+    title = result['title'] or fname_id
+    safe = sanitize(title)
+    out_path = os.path.join(output_dir, f'{safe}.md')
+    with open(out_path, 'w') as f:
+        f.write(f"# {title}\n\n来源: {url}\n\n{result['content'][:8000]}")
+    print(f"✓ 保存: {out_path} ({len(result['content'])} 字符)")
 
-    # Build full markdown
-    meta = []
-    if article.get("author"):
-        meta.append(f"- 作者: {article['author']}")
-    meta.append(f"- 链接: {article['url']}")
-    meta.append(f"- 日期: {date_prefix}")
-    if article.get("type"):
-        meta.append(f"- 类型: {article['type']}")
-    if article.get("voteup"):
-        meta.append(f"- 赞同数: {article['voteup']}")
-
-    full_md = f"# {article['title']}\n\n{md_content}\n\n---\n" + "\n".join(meta) + "\n"
-
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(full_md)
-
-    print(f"SAVED:{filepath}")
-    return filepath
-
-
-def fetch_single(url, output_dir, download_images=False, cookie_str=None):
-    """Fetch and save a single article/answer."""
-    url = resolve_redirect(url)
-    html, final_url = fetch_url(url, cookie_str)
-
-    if "zhuanlan.zhihu.com" in final_url:
-        article = parse_zhuanlan_article(html, final_url)
-    elif "zhihu.com/question/" in final_url:
-        article = parse_answer(html, final_url)
-    elif "zhihu.com" in final_url:
-        # Try as article first
-        article = parse_zhuanlan_article(html, final_url)
-    else:
-        print("ERROR:UNSUPPORTED_URL", file=sys.stderr)
+def sync_collection(collection_name):
+    """同步指定收藏夹"""
+    collection_id = COLLECTION_MAP.get(collection_name)
+    if not collection_id:
+        print(f"错误: 未知收藏夹 '{collection_name}'")
+        print(f"可用收藏夹: {', '.join(sorted(COLLECTION_MAP.keys()))}")
         sys.exit(1)
 
-    if not article.get("content_html"):
-        print("ERROR:PARSE_FAILED", file=sys.stderr)
-        sys.exit(1)
+    col_dir = os.path.join(OUTPUT_BASE, collection_name)
+    os.makedirs(col_dir, exist_ok=True)
 
-    return save_article(article, output_dir, download_images)
+    print(f"同步收藏夹 '{collection_name}' (ID: {collection_id})")
+    items = get_collection_items(collection_id)
+    print(f"共 {len(items)} 篇文章\n")
 
+    existing = set(os.listdir(col_dir))
 
-def fetch_collection(collection_input, output_dir, download_images=False):
-    """Fetch all items in a collection."""
-    # Extract collection ID
-    m = re.search(r'collections/(\d+)', collection_input)
-    if m:
-        collection_id = m.group(1)
-    elif collection_input.isdigit():
-        collection_id = collection_input
-    else:
-        print("ERROR:INVALID_COLLECTION_ID", file=sys.stderr)
-        sys.exit(1)
+    browser = websocket.create_connection(CDP_BROWSER, suppress_raise=True)
 
-    cookie_str = load_cookies()
-    if not cookie_str:
-        print("ERROR:NO_COOKIES", file=sys.stderr)
-        sys.exit(1)
-
-    sync_record = load_sync_record()
-    fetched = 0
-    skipped = 0
-
-    for item_url, item_type in fetch_collection_items(collection_id, cookie_str):
-        if item_url in sync_record.get("fetched", {}):
-            skipped += 1
+    ok, fail, skip = 0, 0, 0
+    for i, item in enumerate(items):
+        fname = sanitize(item['title']) + '.md'
+        if fname in existing:
+            print(f"  [{i+1}/{len(items)}] 跳过(已存在): {item['title'][:35]}")
+            skip += 1
             continue
-        try:
-            fetch_single(item_url, output_dir, download_images, cookie_str)
-            sync_record.setdefault("fetched", {})[item_url] = datetime.now().isoformat()
-            save_sync_record(sync_record)
-            fetched += 1
-            time.sleep(1.5)
-        except Exception as e:
-            print(f"WARN: Failed to fetch {item_url}: {e}", file=sys.stderr)
-            time.sleep(2)
 
-    print(f"COLLECTION_DONE:fetched={fetched},skipped={skipped}")
+        url = (f"https://zhuanlan.zhihu.com/p/{item['id']}"
+               if item['type'] == 'article'
+               else f"https://www.zhihu.com/question/{item['qid']}/answer/{item['aid']}")
 
+        print(f"  [{i+1}/{len(items)}] {item['title'][:35]}... ", end='', flush=True)
+        result = fetch_via_cdp(browser, url)
+
+        if result and result['content'] and len(result['content']) > 100:
+            title = result['title'] or item['title']
+            content = f"# {title}\n\n来源: {url}\n\n{result['content'][:8000]}"
+            fname_out = sanitize(title) + '.md'
+            with open(os.path.join(col_dir, fname_out), 'w') as f:
+                f.write(content)
+            print(f"✓ 保存: {fname_out[:40]}")
+            ok += 1
+        else:
+            print(f"✗ 失败")
+            fail += 1
+
+        time.sleep(2)
+
+    browser.close()
+    print(f"\n完成: 成功 {ok}, 失败 {fail}, 跳过 {skip}")
 
 def main():
     args = sys.argv[1:]
-    if not args:
-        print("Usage: zhihu_fetch.py <url> | --collection <id|url> [output_dir] [--download-images]", file=sys.stderr)
-        sys.exit(1)
 
-    download_images = "--download-images" in args
-    args = [a for a in args if not a.startswith("--")]
+    if '--list' in args or '-l' in args:
+        list_collections()
+        return
 
-    collection_id = None
-    url = None
-    output_dir = DEFAULT_OUTPUT_DIR
+    if '--collection' in args:
+        idx = args.index('--collection')
+        collection_name = args[idx + 1] if idx + 1 < len(args) else None
+        if not collection_name:
+            print("错误: 需要指定收藏夹名称")
+            print("使用 --list 查看所有收藏夹")
+            sys.exit(1)
+        sync_collection(collection_name)
+        return
 
-    # Parse --collection
-    clean_args = sys.argv[1:]
-    if "--collection" in clean_args:
-        idx = clean_args.index("--collection")
-        if idx + 1 < len(clean_args):
-            collection_id = clean_args[idx + 1]
-        remaining = [a for i, a in enumerate(clean_args) if i not in (idx, idx + 1) and not a.startswith("--")]
-        if remaining:
-            output_dir = remaining[0]
-    elif args:
+    if len(args) >= 1 and not args[0].startswith('-'):
         url = args[0]
-        if len(args) > 1:
-            output_dir = args[1]
+        output_dir = args[1] if len(args) > 1 else None
+        fetch_single(url, output_dir)
+        return
 
-    output_dir = os.path.expanduser(output_dir)
+    print(__doc__)
+    print("\n示例:")
+    print("  python3 zhihu_fetch.py --list")
+    print("  python3 zhihu_fetch.py --collection \"体系结构\"")
+    print("  python3 zhihu_fetch.py \"https://zhuanlan.zhihu.com/p/xxx\"")
 
-    if collection_id:
-        fetch_collection(collection_id, output_dir, download_images)
-    elif url:
-        cookie_str = load_cookies()  # Optional for public content
-        fetch_single(url, output_dir, download_images, cookie_str)
-    else:
-        print("ERROR: No URL or --collection provided", file=sys.stderr)
-        sys.exit(1)
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

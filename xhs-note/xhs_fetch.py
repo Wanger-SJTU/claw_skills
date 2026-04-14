@@ -13,7 +13,7 @@ import ssl
 from datetime import datetime
 
 
-COOKIES_PATH = os.path.expanduser("~/cookies.json")
+COOKIES_PATH = os.path.expanduser("~/cookies-xhs.json")
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/xhs-notes")
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 

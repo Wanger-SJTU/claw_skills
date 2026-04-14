@@ -197,7 +197,7 @@ with open('$IMA_FILE') as f:
     content = f.read()
 
 # 提取详细推荐中的论文标题
-detail_titles = re.findall(r'#### (.+?)\n', content)
+detail_titles = re.findall(r'\*\*(.+?)\*\*', content)
 
 # 检查每篇论文是否在 JSON 中存在
 matched_count = 0
