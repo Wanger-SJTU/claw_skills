@@ -10,9 +10,26 @@ metadata:
 
 抓取知乎内容，使用 Chrome CDP 浏览器自动化获取（解决 httpOnly cookie 限制）。
 
-## 前置条件
+## 推荐方案：Playwright headless（优先使用）
 
-1. **Chrome CDP 已启动**：
+**对于公开知乎内容**（文章、回答），推荐直接用 Playwright headless + 移动端 UA，不需要 cookies：
+
+```python
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True, args=['--disable-blink-features=AutomationControlled'])
+    ctx = browser.new_context(
+        user_agent='Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36',
+        viewport={'width':390,'height':844}
+    )
+    page = ctx.new_page()
+    page.goto(url, wait_until='networkidle', timeout=30000)
+    content = page.query_selector('.RichContent').inner_text()
+```
+
+## 前置条件（Chrome CDP 方案）
+
+1. **Chrome CDP 已启动**（收藏夹同步需要）：
    ```bash
    # 检查是否运行
    curl -s http://127.0.0.1:9222/json/version | head -1
@@ -117,8 +134,21 @@ python3 "$AGENTS_SKILL_DIR/zhihu_fetch.py" "https://www.zhihu.com/question/xxx/a
 - **请求间隔**：每篇文章之间等待2秒，避免频率限制
 - **失败重试**：失败的跳过，不阻塞后续文章
 
+### 同步想法（Pins）
+```bash
+python3 "$AGENTS_SKILL_DIR/zhihu_pins.py"
+```
+
+同步当前登录用户的全部知乎「想法」到 `~/codes/collections/0.raw/zhihu/想法/`
+
+- **增量同步**：已存在的自动跳过
+- **图片下载**：想法中的图片自动保存到 `asset/` 子目录
+- **转发内容**：也会保存（标题标记为[转发内容]）
+- **用户配置**：`zhihu_pins.py` 中的 `USER_TOKEN` 变量
+
 ## 已知问题
 
 - **知乎回答（Answer类型）**：部分回答可能因内容过短（<100字符）被跳过
 - **答案折叠**：已折叠的回答无法获取完整内容
 - **已删文章**：知乎上已删除的文章无法抓取
+- **想法（Pin类型）**：收藏夹中的想法会自动同步，图片仅保存链接（不下载到本地）

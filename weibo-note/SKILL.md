@@ -19,9 +19,26 @@ metadata:
 python3 --version
 ```
 
-## Cookies 配置
+## 推荐方案：Playwright headless（优先使用）
 
-微博需要登录态才能获取帖子详情。Cookies 保存在 `~/cookies-weibo.json`。
+**对于公开微博**，推荐直接用 Playwright headless + 移动端 UA，不需要 cookies：
+
+```python
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True, args=['--disable-blink-features=AutomationControlled'])
+    ctx = browser.new_context(
+        user_agent='Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36',
+        viewport={'width':390,'height':844}
+    )
+    page = ctx.new_page()
+    page.goto(url, wait_until='networkidle', timeout=30000)
+    content = page.query_selector('.card-wrap').inner_text()
+```
+
+## Cookies 配置（备用方案）
+
+如果帖子需要登录态才能访问，Cookies 保存在 `~/cookies-weibo.json`。
 
 ### 首次设置（约 30 秒）
 
