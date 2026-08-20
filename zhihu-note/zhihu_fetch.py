@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""
-知乎内容抓取 - CDP浏览器版
-支持单篇文章抓取和收藏夹批量同步
+"""Zhihu collection sync — Playwright CDP (no manual cookies/WS dependency).
 
-用法:
-  单篇: python3 zhihu_fetch.py <url>
-  收藏: python3 zhihu_fetch.py --collection "收藏夹名称"
-  列出收藏夹: python3 zhihu_fetch.py --list
+Connects to the user's running Chrome via Playwright CDP.
+Uses in-page fetch for API calls (inherits Chrome's cookies).
+
+Usage:
+  python3 zhihu_fetch.py --list
+  python3 zhihu_fetch.py --collection AgentCLI
+  python3 zhihu_fetch.py --all
+
+Prerequisites:
+  - Chrome running with --remote-debugging-port=9222
+  - Logged into zhihu.com in Chrome
 """
-import websocket, json, time, re, os, sys, urllib.request
+import os, re, sys, time, random
 from datetime import datetime
 
-# ========== 配置 ==========
-CDP_BROWSER = 'ws://127.0.0.1:9222/devtools/browser/5fb986d5-8c24-459e-bb0b-52d6c729793d'
-COOKIES_PATH = os.path.expanduser('~/cookies-zhihu.json')
-OUTPUT_BASE = os.path.expanduser('~/codes/collections/zhihu')
+OUTPUT_BASE = '/home/wanger/codes/collections/0.raw/zhihu'
+CDP_URL = 'http://127.0.0.1:9222'
+REQUEST_DELAY_MIN = 2
+REQUEST_DELAY_MAX = 3
 
-# 收藏夹名称→ID 映射（通过 API 发现）
 COLLECTION_MAP = {
     '我的收藏':       '735316727',
     '体系结构':       '748264240',
@@ -33,7 +37,7 @@ COLLECTION_MAP = {
     'tvm':           '819468788',
     '编程向':         '104952719',
     'ISP&计算摄影':   '935996897',
-    'dl论文':        '369167380',
+    'dl论文':         '369167380',
     '走向cs':        '117821719',
     '神话源起':       '236298516',
     '投资学习':       '774806875',
@@ -50,241 +54,339 @@ COLLECTION_MAP = {
     '哪天有房子呢':   '111398547',
     '注销':          '297416288',
 }
-# ========== 配置 ==========
 
-def sanitize(title, max_len=50):
-    title = re.sub(r'[<>:"/\\|?*\n\r]', '_', title)
-    return title[:max_len].strip()
 
-def get_cookies_str():
-    if not os.path.exists(COOKIES_PATH):
-        return ''
-    with open(COOKIES_PATH) as f:
-        cookies = json.load(f)
-    if isinstance(cookies, str):
-        return cookies
-    return '; '.join(f"{c['name']}={c['value']}" for c in cookies)
+class ZhihuError(Exception):
+    """Raised when we hit captcha / IP ban / auth wall."""
+    pass
 
-def api_get(url):
-    req = urllib.request.Request(url, headers={
-        'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36',
-        'Cookie': get_cookies_str(),
-        'X-Api-Version': '3.0.91',
-    })
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.loads(r.read().decode('utf-8'))
 
-def get_collection_items(collection_id):
+def safe_filename(title):
+    safe = re.sub(r'[<>:"/\\|?*\n\r]', '_', title)
+    safe = re.sub(r'\s+', ' ', safe).strip()
+    return safe[:100]
+
+
+def delay():
+    time.sleep(random.uniform(REQUEST_DELAY_MIN, REQUEST_DELAY_MAX))
+
+
+def check_blocked(page):
+    """Detect captcha, IP ban, or login wall."""
+    title = page.title() or ''
+    url = page.url or ''
+
+    if 'unhuman' in url or 'captcha' in url:
+        raise ZhihuError(f'被知乎拦截: 验证码 (url={url})')
+
+    try:
+        body = page.evaluate('() => document.body ? document.body.innerText.slice(0, 1000) : ""')
+        if '40362' in body or '暂时限制本次访问' in body:
+            raise ZhihuError('被知乎 IP 限制 (code 40362)，请稍后再试')
+        if '验证码' in body or '滑动验证' in body:
+            raise ZhihuError('页面包含验证码')
+        if '安全验证' in title:
+            raise ZhihuError(f'安全验证拦截 (title={title})')
+    except ZhihuError:
+        raise
+    except Exception:
+        pass
+
+
+def get_collection_items(page, collection_id):
+    """Use in-page fetch to call Zhihu collection API.
+    Inherits cookies from the browser context.
+    """
     items = []
     offset = 0
+
     while True:
         url = f'https://api.zhihu.com/collections/{collection_id}/items?offset={offset}&limit=20'
-        data = api_get(url)
+        result = page.evaluate('''async (url) => {
+            try {
+                const resp = await fetch(url, {credentials: 'include'});
+                if (resp.status === 401) return {error: '401_AUTH'};
+                if (!resp.ok) return {error: '' + resp.status};
+                const data = await resp.json();
+                return {data: data};
+            } catch(e) {
+                return {error: e.message};
+            }
+        }''', url)
+
+        if result.get('error'):
+            err = result['error']
+            if err == '401_AUTH':
+                raise ZhihuError('API 认证失败 (401)，请在 Chrome 中登录知乎')
+            raise ZhihuError(f'API 错误: {err}')
+
+        data = result.get('data', {})
         for item in data.get('data', []):
             c = item.get('content', {})
             ct = c.get('type', '')
+
             if ct == 'article':
-                items.append({'type': 'article', 'id': c['id'],
-                              'title': c.get('title', c.get('excerpt_title', '?'))})
+                aid = c['id']
+                title = c.get('title', c.get('excerpt_title', '?'))
+                items.append({
+                    'type': 'article', 'id': aid,
+                    'title': title,
+                    'url': f'https://zhuanlan.zhihu.com/p/{aid}',
+                })
             elif ct == 'answer':
                 qid = c.get('question', {}).get('id', '')
                 aid = c.get('id', '')
                 if qid and aid:
-                    items.append({'type': 'answer', 'qid': qid, 'aid': aid,
-                                  'title': f'Answer-{aid}'})
+                    q_title = c.get('question', {}).get('title', '')
+                    title = q_title if q_title else f'Answer-{aid}'
+                    items.append({
+                        'type': 'answer', 'id': aid,
+                        'title': title,
+                        'url': f'https://www.zhihu.com/question/{qid}/answer/{aid}',
+                    })
+
         if data.get('paging', {}).get('is_end'):
             break
         offset += 20
         time.sleep(0.5)
+
     return items
 
-def list_collections():
-    """列出所有收藏夹"""
-    collections = []
-    for offset in [0, 20]:
-        url = f'https://api.zhihu.com/people/wang-er-90-86/collections?limit=20&offset={offset}'
-        try:
-            data = api_get(url)
-            for c in data.get('data', []):
-                collections.append({
-                    'id': str(c['id']),
-                    'title': c['title'],
-                    'count': c.get('item_count', 0)
-                })
-        except Exception as e:
-            print(f"获取失败: {e}")
-    collections.sort(key=lambda x: x['title'])
-    print(f"共 {len(collections)} 个收藏夹:\n")
-    print(f"  {'ID':>12} | {'篇数':>4} | 名称")
-    print('  ' + '-' * 40)
-    for c in collections:
-        print(f"  {c['id']:>12} | {c['count']:>4} | {c['title']}")
-    print("\n使用方法:")
-    print(f"  python3 zhihu_fetch.py --collection \"体系结构\"")
-    print(f"  python3 zhihu_fetch.py --collection \"LLM&SD\"")
 
-def fetch_via_cdp(browser_ws, url):
-    """用CDP打开URL并提取正文"""
-    def bsend(msg):
-        browser_ws.send(json.dumps(msg))
-        try:
-            return json.loads(browser_ws.recv())
-        except:
-            return {}
+def fetch_article_content(page, url):
+    """Visit an article/answer page and extract title, date, content HTML."""
+    page.goto(url, wait_until='domcontentloaded', timeout=30000)
+    check_blocked(page)
 
-    r = bsend({'id': 1, 'method': 'Target.createTarget', 'params': {'url': url}})
-    tab_id = r.get('result', {}).get('targetId', '')
-    if not tab_id:
-        return None
-
-    tab_ws = None
     try:
-        tab_ws = websocket.create_connection(
-            f'ws://127.0.0.1:9222/devtools/page/{tab_id}',
-            suppress_raise=True, sock_opt=(None, None, 8192)
+        page.wait_for_selector(
+            '.RichContent, .Post-RichText, .RichText, .AnswerItem, [class*="RichContent"]',
+            timeout=15000
         )
-        def tsend(msg):
-            tab_ws.send(json.dumps(msg))
-            try:
-                return json.loads(tab_ws.recv())
-            except:
-                return {}
+    except Exception:
+        pass
 
-        for _ in range(15):
-            time.sleep(2)
-            r = tsend({'id': 1, 'method': 'Runtime.evaluate',
-                       'params': {'expression': 'document.readyState', 'returnByValue': True}})
-            if r.get('result', {}).get('result', {}).get('value') == 'complete':
-                break
+    time.sleep(2)
 
-        r = tsend({'id': 2, 'method': 'Runtime.evaluate',
-                   'params': {'expression': 'document.title', 'returnByValue': True}})
-        title = (r.get('result', {}).get('result', {}).get('value', '') or '').replace(' - 知乎', '').strip()
+    title = page.evaluate('''() => {
+        const sel = '.Post-Title, h1.Post-Title, .QuestionHeader-title, h1';
+        const t = document.querySelector(sel);
+        if (t) return t.textContent.trim();
+        return document.title.replace(/ - 知乎$| - 知乎专栏$/, '').trim();
+    }''')
 
-        r = tsend({'id': 3, 'method': 'Runtime.evaluate',
-                   'params': {'expression': 'document.body.innerText', 'returnByValue': True}})
-        content = (r.get('result', {}).get('result', {}).get('value', '') or '')
+    date = page.evaluate('''() => {
+        const sels = ['span.meta-item', 'div.meta-item', 'time', '.ContentItem-time',
+                   'span.created-time', '.Post-TimeLine',
+                   '.ContentItem-meta span', '.AnswerItem-meta span'];
+        for (const sel of sels) {
+            const e = document.querySelector(sel);
+            if (e) {
+                const txt = e.textContent.trim();
+                if (/\\d{4}/.test(txt)) return txt;
+            }
+        }
+        return '';
+    }''')
 
-        return {'title': title, 'content': content}
+    content_html = page.evaluate('''() => {
+        const sels = [
+            'article.Post-Main', 'div.Post-RichTextContainer',
+            'div.RichContent-inner', 'div.RichText',
+            '.ContentItem-content.RichContent-inner',
+            'div[class*="RichContent"]',
+            '.AnswerItem .RichContent-inner',
+            'div[data-zop-article]',
+        ];
+        for (const sel of sels) {
+            const el = document.querySelector(sel);
+            if (el && el.textContent.trim().length > 50) return el.innerHTML;
+        }
+        let best = null, bestLen = 0;
+        document.querySelectorAll('div').forEach(d => {
+            const t = d.textContent.trim().length;
+            if (t > bestLen && t > 200) { bestLen = t; best = d; }
+        });
+        return best ? best.innerHTML : '';
+    }''')
 
-    finally:
-        if tab_ws:
-            tab_ws.close()
-        bsend({'id': 998, 'method': 'Target.closeTarget', 'params': {'targetId': tab_id}})
+    actual_url = page.url
+    return {'title': title, 'date': date, 'html': content_html, 'url': actual_url}
 
-def fetch_single(url, output_dir=None):
-    """抓取单篇文章"""
-    # 解析URL
-    article_id = re.search(r'zhihu\.com/p/(\d+)', url)
-    answer = re.search(r'zhihu\.com/question/(\d+)/answer/(\d+)', url)
-    if article_id:
-        fetch_url = f'https://zhuanlan.zhihu.com/p/{article_id.group(1)}'
-        fname_id = article_id.group(1)
-    elif answer:
-        fetch_url = f'https://www.zhihu.com/question/{answer.group(1)}/answer/{answer.group(2)}'
-        fname_id = answer.group(2)
-    else:
-        print("ERROR:PARSE_FAILED - 无法解析URL")
-        return
 
-    output_dir = output_dir or os.path.join(OUTPUT_BASE, '我的收藏')
-    os.makedirs(output_dir, exist_ok=True)
+def clean_html(html):
+    html = re.sub(r'<iframe[^>]*>.*?</iframe>', '', html, flags=re.DOTALL)
+    html = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.DOTALL)
+    html = re.sub(r'<style[^>]*>.*?</style>', '', html, flags=re.DOTALL)
+    html = re.sub(r'<noscript[^>]*>.*?</noscript>', '', html, flags=re.DOTALL)
+    return html
 
-    print(f"抓取: {fetch_url}")
-    browser = websocket.create_connection(CDP_BROWSER, suppress_raise=True)
-    result = fetch_via_cdp(browser, fetch_url)
-    browser.close()
 
-    if not result or not result['content'] or len(result['content']) < 100:
-        print("ERROR:FETCH_FAILED - 内容获取失败")
-        return
+def html_to_md(html):
+    html = re.sub(r'<br\s*/?>', '\n', html)
+    html = re.sub(r'</p>', '\n\n', html)
+    html = re.sub(r'</div>', '\n', html)
+    html = re.sub(r'<h(\d)[^>]*>(.*?)</\1>', r'\n\2\n', html, flags=re.DOTALL)
+    html = re.sub(r'<li[^>]*>(.*?)</li>', r'\n- \1', html, flags=re.DOTALL)
+    html = re.sub(r'<img[^>]*src=["\']([^"\']+)["\'][^>]*>', r'![图片](\1)', html)
+    html = re.sub(r'<[^>]+>', '', html)
+    html = re.sub(r'&[a-z]+;', ' ', html)
+    html = re.sub(r'\n{3,}', '\n\n', html)
+    return html.strip()
 
-    title = result['title'] or fname_id
-    safe = sanitize(title)
-    out_path = os.path.join(output_dir, f'{safe}.md')
-    with open(out_path, 'w') as f:
-        f.write(f"# {title}\n\n来源: {url}\n\n{result['content'][:8000]}")
-    print(f"✓ 保存: {out_path} ({len(result['content'])} 字符)")
 
-def sync_collection(collection_name):
-    """同步指定收藏夹"""
+def write_markdown(title, content, source_url, pub_date, output_path):
+    today = datetime.now().strftime('%Y-%m-%d')
+    date_str = today
+    if pub_date:
+        m = re.search(r'(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})', pub_date)
+        if m:
+            date_str = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    escaped_title = title.replace('"', '\\"')
+    fm = f'''---
+title: "{escaped_title}"
+date: {date_str}
+tags: [知乎]
+source: {source_url}
+
+---
+
+'''
+    with open(output_path, 'w', encoding='utf-8') as f:
+        f.write(fm + content)
+
+
+def sync_collection(collection_name, page):
+    """Sync a single collection using the provided page."""
     collection_id = COLLECTION_MAP.get(collection_name)
     if not collection_id:
         print(f"错误: 未知收藏夹 '{collection_name}'")
-        print(f"可用收藏夹: {', '.join(sorted(COLLECTION_MAP.keys()))}")
-        sys.exit(1)
+        return 0, 0, 0
 
     col_dir = os.path.join(OUTPUT_BASE, collection_name)
     os.makedirs(col_dir, exist_ok=True)
 
+    print(f"\n{'='*60}")
     print(f"同步收藏夹 '{collection_name}' (ID: {collection_id})")
-    items = get_collection_items(collection_id)
-    print(f"共 {len(items)} 篇文章\n")
+    print(f"{'='*60}")
+
+    # Visit zhihu.com first to establish session
+    try:
+        page.goto('https://www.zhihu.com', wait_until='domcontentloaded', timeout=15000)
+        check_blocked(page)
+    except ZhihuError:
+        raise
+    except Exception as e:
+        print(f"  访问知乎首页失败: {e}")
+
+    items = get_collection_items(page, collection_id)
+    print(f"  发现 {len(items)} 篇文章")
 
     existing = set(os.listdir(col_dir))
-
-    browser = websocket.create_connection(CDP_BROWSER, suppress_raise=True)
-
     ok, fail, skip = 0, 0, 0
+
     for i, item in enumerate(items):
-        fname = sanitize(item['title']) + '.md'
+        fname = safe_filename(item['title']) + '.md'
         if fname in existing:
-            print(f"  [{i+1}/{len(items)}] 跳过(已存在): {item['title'][:35]}")
+            print(f"  [{i+1}/{len(items)}] 跳过: {item['title'][:40]}")
             skip += 1
             continue
 
-        url = (f"https://zhuanlan.zhihu.com/p/{item['id']}"
-               if item['type'] == 'article'
-               else f"https://www.zhihu.com/question/{item['qid']}/answer/{item['aid']}")
+        url = item['url']
+        print(f"  [{i+1}/{len(items)}] {item['title'][:40]}... ", end='', flush=True)
 
-        print(f"  [{i+1}/{len(items)}] {item['title'][:35]}... ", end='', flush=True)
-        result = fetch_via_cdp(browser, url)
-
-        if result and result['content'] and len(result['content']) > 100:
-            title = result['title'] or item['title']
-            content = f"# {title}\n\n来源: {url}\n\n{result['content'][:8000]}"
-            fname_out = sanitize(title) + '.md'
-            with open(os.path.join(col_dir, fname_out), 'w') as f:
-                f.write(content)
-            print(f"✓ 保存: {fname_out[:40]}")
-            ok += 1
-        else:
-            print(f"✗ 失败")
+        try:
+            result = fetch_article_content(page, url)
+            if result and result['html'] and len(result['html']) > 100:
+                title = result['title'] or item['title']
+                safe = safe_filename(title)
+                cleaned = clean_html(result['html'])
+                md = html_to_md(cleaned)
+                out_path = os.path.join(col_dir, safe + '.md')
+                write_markdown(title, md, result['url'] or url, result['date'], out_path)
+                print(f"✓")
+                ok += 1
+            else:
+                print(f"✗ (内容为空)")
+                fail += 1
+        except ZhihuError as e:
+            print(f"\n\n⚠️  {e}")
+            print("停止同步")
+            return ok, fail + (len(items) - i - 1), skip
+        except Exception as e:
+            print(f"✗ ({type(e).__name__}: {e})")
             fail += 1
 
-        time.sleep(2)
+        delay()
 
-    browser.close()
-    print(f"\n完成: 成功 {ok}, 失败 {fail}, 跳过 {skip}")
+    print(f"\n完成 '{collection_name}': 成功 {ok}, 失败 {fail}, 跳过 {skip}")
+    return ok, fail, skip
+
 
 def main():
+    from playwright.sync_api import sync_playwright
+
     args = sys.argv[1:]
-
-    if '--list' in args or '-l' in args:
-        list_collections()
+    if '--list' in args:
+        for name in sorted(COLLECTION_MAP.keys()):
+            print(f"  {name}")
         return
+    if '--collection' not in args:
+        print('用法: python zhihu_fetch.py --collection <收藏夹名>')
+        print('      python zhihu_fetch.py --list')
+        print('      python zhihu_fetch.py --all')
+        sys.exit(1)
 
-    if '--collection' in args:
+    all_mode = '--all' in args
+    if all_mode:
+        collections_to_sync = sorted(COLLECTION_MAP.keys())
+    else:
         idx = args.index('--collection')
         collection_name = args[idx + 1] if idx + 1 < len(args) else None
         if not collection_name:
-            print("错误: 需要指定收藏夹名称")
-            print("使用 --list 查看所有收藏夹")
+            print('请指定收藏夹名')
             sys.exit(1)
-        sync_collection(collection_name)
-        return
+        if collection_name not in COLLECTION_MAP:
+            print(f"未知收藏夹 '{collection_name}'，可用:")
+            for n in sorted(COLLECTION_MAP.keys()):
+                print(f"  {n}")
+            sys.exit(1)
+        collections_to_sync = [collection_name]
 
-    if len(args) >= 1 and not args[0].startswith('-'):
-        url = args[0]
-        output_dir = args[1] if len(args) > 1 else None
-        fetch_single(url, output_dir)
-        return
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.connect_over_cdp(CDP_URL)
+        except Exception as e:
+            print(f"无法连接到 Chrome CDP ({CDP_URL}): {e}")
+            print("请确保 Chrome 已启动并开启 --remote-debugging-port=9222")
+            sys.exit(1)
 
-    print(__doc__)
-    print("\n示例:")
-    print("  python3 zhihu_fetch.py --list")
-    print("  python3 zhihu_fetch.py --collection \"体系结构\"")
-    print("  python3 zhihu_fetch.py \"https://zhuanlan.zhihu.com/p/xxx\"")
+        ctx = browser.contexts[0]
+        page = ctx.new_page()
+
+        total_ok, total_fail, total_skip = 0, 0, 0
+        blocked = False
+
+        for col_name in collections_to_sync:
+            ok, fail, skip = sync_collection(col_name, page)
+            total_ok += ok
+            total_fail += fail
+            total_skip += skip
+            if fail > skip + ok and ok == 0:
+                blocked = True
+                break
+            delay()
+
+        page.close()
+        browser.close()
+
+    print(f"\n{'='*60}")
+    print(f"总计: 成功 {total_ok}, 失败 {total_fail}, 跳过 {total_skip}")
+    print(f"{'='*60}")
+
+    if blocked:
+        sys.exit(2)
+
 
 if __name__ == '__main__':
     main()
