@@ -17,7 +17,7 @@ import os, re, sys, time, random
 from datetime import datetime
 
 OUTPUT_BASE = '/home/wanger/codes/collections/0.raw/zhihu'
-CDP_URL = 'http://127.0.0.1:9222'
+CDP_URL = 'http://127.0.0.1:9223'
 REQUEST_DELAY_MIN = 2
 REQUEST_DELAY_MAX = 3
 
@@ -59,6 +59,57 @@ COLLECTION_MAP = {
 class ZhihuError(Exception):
     """Raised when we hit captcha / IP ban / auth wall."""
     pass
+
+
+def get_cookies_via_cdp():
+    """Read cookies from the running Chrome via raw CDP websocket.
+    Fallback for when Playwright's connect_over_cdp handshake hangs.
+    """
+    import json, urllib.request
+    from websocket import create_connection
+    ver = json.load(urllib.request.urlopen(CDP_URL + '/json/version', timeout=10))
+    ws = create_connection(ver['webSocketDebuggerUrl'], timeout=20)
+    try:
+        ws.send(json.dumps({'id': 1, 'method': 'Storage.getCookies'}))
+        while True:
+            r = json.loads(ws.recv())
+            if r.get('id') == 1:
+                if 'result' not in r:
+                    raise RuntimeError(f'CDP cookie 读取失败: {r.get("error")}')
+                return r['result']['cookies']
+    finally:
+        ws.close()
+
+
+def connect_browser(p):
+    """Return (browser, ctx, attached). Try connect_over_cdp first;
+    fall back to exporting cookies into a Playwright-owned browser."""
+    try:
+        browser = p.chromium.connect_over_cdp(CDP_URL, timeout=20000)
+        return browser, browser.contexts[0], True
+    except Exception as e:
+        print(f'CDP attach 失败/超时 ({type(e).__name__})，回退: 导出 Chrome cookies 到独立浏览器')
+        raw = get_cookies_via_cdp()
+        cookies = []
+        for c in raw:
+            nc = {'name': c['name'], 'value': c['value'],
+                  'domain': c['domain'], 'path': c.get('path', '/')}
+            if not c.get('session'):
+                nc['expires'] = c.get('expires', -1)
+            if c.get('httpOnly') is not None:
+                nc['httpOnly'] = c['httpOnly']
+            if c.get('secure') is not None:
+                nc['secure'] = c['secure']
+            ss = c.get('sameSite', '')
+            if ss in ('Lax', 'Strict', 'None'):
+                nc['sameSite'] = ss
+            cookies.append(nc)
+        browser = p.chromium.launch(headless=True, args=['--disable-blink-features=AutomationControlled'])
+        ctx = browser.new_context(
+            user_agent='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36',
+            viewport={'width': 1280, 'height': 800})
+        ctx.add_cookies(cookies)
+        return browser, ctx, False
 
 
 def safe_filename(title):
@@ -174,6 +225,8 @@ def fetch_article_content(page, url):
         if (t) return t.textContent.trim();
         return document.title.replace(/ - 知乎$| - 知乎专栏$/, '').trim();
     }''')
+    # 去掉知乎页面标题的 "(N 条消息) " 前缀（二哥 2026-11-12 要求）
+    title = re.sub(r'^\(\d+ 条消息\)\s*', '', title)
 
     date = page.evaluate('''() => {
         const sels = ['span.meta-item', 'div.meta-item', 'time', '.ContentItem-time',
@@ -256,8 +309,26 @@ source: {source_url}
         f.write(fm + content)
 
 
-def sync_collection(collection_name, page):
-    """Sync a single collection using the provided page."""
+def is_error_content(md_text):
+    """Check if content is a Zhihu API error JSON or safety-verification placeholder."""
+    if not md_text or len(md_text.strip()) < 20:
+        return True
+    if '您当前请求存在异常' in md_text:
+        return True
+    if '安全验证' in md_text[:200]:
+        return True
+    # API error JSON with code 40362
+    if re.search(r'"?error_code"?\s*[:=]\s*40362', md_text) or '40362' in md_text[:500]:
+        return True
+    return False
+
+
+def sync_collection(collection_name, page, max_count=0):
+    """Sync a single collection using the provided page.
+
+    max_count: max number of NEW articles to fetch this run (existing skipped
+    ones don't count). 0 = unlimited.
+    """
     collection_id = COLLECTION_MAP.get(collection_name)
     if not collection_id:
         print(f"错误: 未知收藏夹 '{collection_name}'")
@@ -284,6 +355,7 @@ def sync_collection(collection_name, page):
 
     existing = set(os.listdir(col_dir))
     ok, fail, skip = 0, 0, 0
+    consecutive_40362 = 0
 
     for i, item in enumerate(items):
         fname = safe_filename(item['title']) + '.md'
@@ -291,6 +363,10 @@ def sync_collection(collection_name, page):
             print(f"  [{i+1}/{len(items)}] 跳过: {item['title'][:40]}")
             skip += 1
             continue
+
+        if max_count and ok >= max_count:
+            print(f"  已达本次上限 --max {max_count}，停止本收藏夹")
+            break
 
         url = item['url']
         print(f"  [{i+1}/{len(items)}] {item['title'][:40]}... ", end='', flush=True)
@@ -302,6 +378,16 @@ def sync_collection(collection_name, page):
                 safe = safe_filename(title)
                 cleaned = clean_html(result['html'])
                 md = html_to_md(cleaned)
+                if is_error_content(md):
+                    print(f"✗ (内容为报错/安全验证，已丢弃)")
+                    fail += 1
+                    if '40362' in md[:500]:
+                        consecutive_40362 += 1
+                        if consecutive_40362 >= 2:
+                            print("\n⚠️  连续 2 次 40362 风控，停止本轮同步")
+                            return ok, fail, skip
+                    continue
+                consecutive_40362 = 0
                 out_path = os.path.join(col_dir, safe + '.md')
                 write_markdown(title, md, result['url'] or url, result['date'], out_path)
                 print(f"✓")
@@ -327,6 +413,22 @@ def main():
     from playwright.sync_api import sync_playwright
 
     args = sys.argv[1:]
+    max_count = 0
+    for opt in ('--limit', '--max'):
+        if opt in args:
+            idx = args.index(opt)
+            if idx + 1 < len(args):
+                try:
+                    max_count = int(args[idx + 1])
+                    args = args[:idx] + args[idx + 2:]
+                except ValueError:
+                    print(f'{opt} 需要一个整数参数')
+                    sys.exit(1)
+            else:
+                print(f'{opt} 需要一个整数参数')
+                sys.exit(1)
+            break
+
     if '--list' in args:
         for name in sorted(COLLECTION_MAP.keys()):
             print(f"  {name}")
@@ -354,21 +456,14 @@ def main():
         collections_to_sync = [collection_name]
 
     with sync_playwright() as p:
-        try:
-            browser = p.chromium.connect_over_cdp(CDP_URL)
-        except Exception as e:
-            print(f"无法连接到 Chrome CDP ({CDP_URL}): {e}")
-            print("请确保 Chrome 已启动并开启 --remote-debugging-port=9222")
-            sys.exit(1)
-
-        ctx = browser.contexts[0]
+        browser, ctx, attached = connect_browser(p)
         page = ctx.new_page()
 
         total_ok, total_fail, total_skip = 0, 0, 0
         blocked = False
 
         for col_name in collections_to_sync:
-            ok, fail, skip = sync_collection(col_name, page)
+            ok, fail, skip = sync_collection(col_name, page, max_count)
             total_ok += ok
             total_fail += fail
             total_skip += skip
