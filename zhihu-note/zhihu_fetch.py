@@ -18,6 +18,9 @@ from datetime import datetime
 
 OUTPUT_BASE = '/home/wanger/codes/collections/0.raw/zhihu'
 CDP_URL = 'http://127.0.0.1:9223'
+# 2026-11-29 21:23 cron 超时根因：page.evaluate 里的 fetch 无超时保护
+FETCH_TIMEOUT_MS = 20000
+MAX_PAGES = 60
 REQUEST_DELAY_MIN = 2
 REQUEST_DELAY_MAX = 3
 
@@ -151,24 +154,37 @@ def get_collection_items(page, collection_id):
     items = []
     offset = 0
 
-    while True:
+    # 2026-11-29 21:23 那轮 cron 超时（710s）的根因之一：分页循环无上限，
+    # 若 is_end 一直不返回就会无限拉下去。收藏夹最大 600+ 篇，60 页足够覆盖。
+    for _page in range(MAX_PAGES):
         url = f'https://api.zhihu.com/collections/{collection_id}/items?offset={offset}&limit=20'
-        result = page.evaluate('''async (url) => {
+        result = page.evaluate('''async ({url, timeoutMs}) => {
+            // 必须有 AbortController：page.evaluate 不受 Playwright 默认超时约束，
+            // api.zhihu.com 若挂起（网络抖动/风控），这个 promise 永不就绪 →
+            // 抓取进程 hang 住 → cron 撞 600s 上限被 SIGTERM。
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
             try {
-                const resp = await fetch(url, {credentials: 'include'});
+                const resp = await fetch(url, {credentials: 'include', signal: ctrl.signal});
                 if (resp.status === 401) return {error: '401_AUTH'};
                 if (!resp.ok) return {error: '' + resp.status};
                 const data = await resp.json();
                 return {data: data};
             } catch(e) {
+                if (e.name === 'AbortError') return {error: 'FETCH_TIMEOUT'};
                 return {error: e.message};
+            } finally {
+                clearTimeout(timer);
             }
-        }''', url)
+        }''', {'url': url, 'timeoutMs': FETCH_TIMEOUT_MS})
 
         if result.get('error'):
             err = result['error']
             if err == '401_AUTH':
                 raise ZhihuError('API 认证失败 (401)，请在 Chrome 中登录知乎')
+            if err == 'FETCH_TIMEOUT':
+                raise ZhihuError(f'收藏夹 API 请求超时（>{FETCH_TIMEOUT_MS}ms），'
+                                f'offset={offset} —— 判定为网络/风控挂起，停止本轮')
             raise ZhihuError(f'API 错误: {err}')
 
         data = result.get('data', {})
@@ -200,6 +216,8 @@ def get_collection_items(page, collection_id):
             break
         offset += 20
         time.sleep(0.5)
+    else:
+        print(f"  分页达到上限 {MAX_PAGES} 页，提前停止（items={len(items)}）")
 
     return items
 
