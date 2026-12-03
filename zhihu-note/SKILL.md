@@ -42,10 +42,75 @@ python3 "$AGENTS_SKILL_DIR/zhihu_fetch.py" --collection 全部 --all
 
 - **收藏夹列表**：通过 Playwright CDP 连接 Chrome，使用 in-page `fetch()` 调用知乎 API（继承 Chrome 的登录态）
 - **文章内容**：同一 Chrome 页面内导航到文章 URL，用 CSS 选择器提取 `.RichContent` / `.Post-RichText` 等内容区域
+- **HTML → Markdown**：`zhihu_md.py`，基于 **DOM 树**（BeautifulSoup）转换，保留全部排版语义
 - **增量同步**：已存在的 `.md` 文件自动跳过
 - **Pin（想法）类型**：自动跳过
 - **错误处理**：遇到验证码/IP 限制（40362）立即停止并报告
 - **请求间隔**：每篇文章间隔 2-3 秒
+
+## ⚠️ 排版完整性（2026-12-03 重写，务必遵守）
+
+旧版用正则剥标签（`re.sub(r'<[^>]+>', '', html)`），把结构信息全扔了 ——
+标题、加粗、代码块、引用、表格全丢，相邻块被粘成一行
+（"GPU DirectGPU Direct 是 NVIDIA…"），还混入作者 bio、"314 人赞同了该文章"
+这类页面噪声。**现在一律走 `zhihu_md.py` 的 DOM 转换**，不要改回正则。
+
+转换器要点：
+
+| 元素 | 处理 |
+|------|------|
+| h1–h6 | `#` … `######`（去掉 `<b>` 造成的冗余 `## **x**`） |
+| strong / b | `**文字**` |
+| em / i | `*文字*` |
+| code | `` `文字` `` |
+| pre | ``` 围栏代码块 |
+| blockquote | `> 引用` |
+| ul / ol / li | `- ` / `1. `（保留嵌套） |
+| table | GFM 表格 |
+| a | `[文字](url)` |
+| img / figure | `![alt](url)`，**独立成段**；figcaption 转 `> 图注` |
+| `span.ztext-math[data-tex]` | `$...$` / `$$...$$`（**只取 data-tex**，内部 MathJax 副本会重复输出） |
+
+三个必须记住的坑：
+
+1. **正文容器要取「最长」匹配，不能 `select_one`**。
+   回答页（/question/…/answer/…）有多条回答，第一条常是「赞同了 xx 的回答」
+   这种 55 字符的短壳 → 选它会转换出空正文。
+2. **正文外层 class 是 `CopyrightRichText-richText`**，噪声规则里**不能**写
+   `^Copyright` —— 会把整篇正文杀掉（2026-12-03 实测，转换结果 0 字符）。
+3. **图片必须落本地 `asset/`**。知乎图床防盗链：curl 直接打返回 567（UA 校验），
+   但 urllib 带正常 UA 能下。远程 URL 留在线上必 404。
+   目录结构 `<收藏夹>/<slug>/asset/<md5(url)[:10]>.jpg`，md 里引用 `asset/<name>`。
+
+## 历史存量修复
+
+2026-12-03 之前的文章多数已被压平成纯文本（1245 篇里 533 篇）。
+用 `zhihu_repair.py` 按 `source` URL 重抓重生成：
+
+```bash
+python3 "$AGENTS_SKILL_DIR/zhihu_repair.py" --dry-run --limit 20   # 先看清单
+python3 "$AGENTS_SKILL_DIR/zhihu_repair.py" --limit 50            # 修 50 篇
+python3 "$AGENTS_SKILL_DIR/zhihu_repair.py" --file "0.raw/zhihu/xxx.md"
+```
+
+保留原 front matter，只换正文。图片同时落本地。
+
+## front matter 必须与存量一致
+
+```yaml
+---
+title: "..."
+date: 2026-07-31
+tags: [知乎]
+source: https://zhuanlan.zhihu.com/p/...
+wiki: false
+nav_hidden: true
+disableNunjucks: true
+permalink: "/collections/0.raw/zhihu/<收藏夹>/<slug>/"
+---
+```
+
+缺 permalink → hexo 猜路由，中文 + 特殊字符会生成不可访问的 URL。
 
 ## 输出
 

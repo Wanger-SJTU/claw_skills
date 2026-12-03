@@ -16,6 +16,9 @@ Prerequisites:
 import os, re, sys, time, random
 from datetime import datetime
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zhihu_md
+
 OUTPUT_BASE = '/home/wanger/codes/collections/0.raw/zhihu'
 CDP_URL = 'http://127.0.0.1:9223'
 # 2026-11-29 21:23 cron 超时根因：page.evaluate 里的 fetch 无超时保护
@@ -294,19 +297,25 @@ def clean_html(html):
 
 
 def html_to_md(html):
-    html = re.sub(r'<br\s*/?>', '\n', html)
-    html = re.sub(r'</p>', '\n\n', html)
-    html = re.sub(r'</div>', '\n', html)
-    html = re.sub(r'<h(\d)[^>]*>(.*?)</\1>', r'\n\2\n', html, flags=re.DOTALL)
-    html = re.sub(r'<li[^>]*>(.*?)</li>', r'\n- \1', html, flags=re.DOTALL)
-    html = re.sub(r'<img[^>]*src=["\']([^"\']+)["\'][^>]*>', r'![图片](\1)', html)
-    html = re.sub(r'<[^>]+>', '', html)
-    html = re.sub(r'&[a-z]+;', ' ', html)
-    html = re.sub(r'\n{3,}', '\n\n', html)
-    return html.strip()
+    """知乎正文 HTML → Markdown。
+
+    2026-12-03 起改用 DOM 转换（zhihu_md.py）：旧实现用正则剥标签，
+    把标题/加粗/代码块/引用/表格全丢了，还把相邻块粘成一行
+    （"GPU DirectGPU Direct 是 NVIDIA…"），并混入作者 bio、
+    "N 人赞同了该文章" 这类页面噪声。
+    """
+    return zhihu_md.html_to_md(html)
 
 
-def write_markdown(title, content, source_url, pub_date, output_path):
+def write_markdown(title, content, source_url, pub_date, output_path,
+                   collection_name=None, slug=None):
+    """写 Markdown。
+
+    front matter 必须与 0.raw/zhihu 存量一致（161 篇里 160 篇都带 permalink）：
+        wiki: false / nav_hidden: true / disableNunjucks: true
+        permalink: /collections/0.raw/zhihu/<收藏夹>/<slug>/
+    缺 permalink → hexo 用文件名猜路由，中文+特殊字符会生成不可访问的 URL。
+    """
     today = datetime.now().strftime('%Y-%m-%d')
     date_str = today
     if pub_date:
@@ -314,11 +323,15 @@ def write_markdown(title, content, source_url, pub_date, output_path):
         if m:
             date_str = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
     escaped_title = title.replace('"', '\\"')
+    permalink = ''
+    if collection_name and slug:
+        permalink = ('\nwiki: false\nnav_hidden: true\ndisableNunjucks: true\n'
+                     'permalink: "/collections/0.raw/zhihu/%s/%s/"' % (collection_name, slug))
     fm = f'''---
 title: "{escaped_title}"
 date: {date_str}
 tags: [知乎]
-source: {source_url}
+source: {source_url}{permalink}
 
 ---
 
@@ -407,8 +420,18 @@ def sync_collection(collection_name, page, max_count=0):
                     continue
                 consecutive_40362 = 0
                 out_path = os.path.join(col_dir, safe + '.md')
-                write_markdown(title, md, result['url'] or url, result['date'], out_path)
-                print(f"✓")
+                # 图片落本地 asset/：知乎图床防盗链，远程 URL 线上必 404。
+                # 目录名与 md 同名（与 0.raw/zhihu 存量结构一致）。
+                # ⚠️ asset_dir 必须是 <同名目录>/asset —— md 里引用的是 asset/<name>，
+                #    下到 <同名目录>/ 根下会 404（目录存在但 asset/ 是空的）。
+                asset_dir = os.path.join(col_dir, safe, 'asset')
+                md, img_ok, img_fail = zhihu_md.download_images(md, None, asset_dir)
+                write_markdown(title, md, result['url'] or url, result['date'], out_path,
+                               collection_name=collection_name, slug=safe)
+                if img_fail:
+                    print(f"✓ (图 {img_ok} 下到本地, {img_fail} 失败保留远程URL)")
+                else:
+                    print(f"✓")
                 ok += 1
             else:
                 print(f"✗ (内容为空)")
