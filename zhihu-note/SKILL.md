@@ -130,3 +130,20 @@ permalink: "/collections/0.raw/zhihu/<收藏夹>/<slug>/"
 ## 收藏夹列表
 
 共 31 个收藏夹，名称见 `zhihu_fetch.py` 中的 `COLLECTION_MAP`。
+
+## 坑位速查（2026-12-03 实测）
+
+| 现象 | 根因 | 解法 |
+|---|---|---|
+| 图片全下不下来 | WebP 魔数用 `data[:3]` 比 4 字节 `b'RIFF'`，永远不等 | `_is_image()` 按各格式真实字节数比 |
+| 想法(pins)正文为空 | 容器 class 与专栏/回答不同 | `div.ContentItem.PinItem > div.RichContent-inner > span#content`；链接卡在兄弟节点，标题取 `a[data-text]` |
+| 链接卡标题带「赞同数·评论数」 | `a.get_text()` 把整个卡片的文字拼进来 | 用 `a[data-text]` 或 `.LinkCard-title` |
+| 排版没改进的稿子远程图永远在 | 图片下载排在改进判定之后 | 下载提到判定之前 |
+| 「清理 HTML 残留」被误判成内容缩水 | 护栏比原始字符数，旧稿残留标签虚增长度 | 比可见文本 `visible_len()`，相对+绝对双阈值 |
+| 抓回来是「该内容已被作者删除」 | 上游原文已被删 | `is_deleted_content()` 识别后**保留本地副本**，不覆盖，标记终态 |
+| 图片 URL 下载失败 | Typora 导出尾巴 `?source=xxx needBackground=1` 含空格 | 剥掉尾部空格再下 |
+| 护栏拒绝写回后原文已丢 | 覆盖了才判断 | 先 `git checkout --` 回滚再改 |
+| 存量修复跑到一半进程消失 | nohup/setsid 起的进程在工具调用结束时被连带回收 | systemd --user unit 托管 |
+| 修好了但明天同步又变扁平 | `sync_zhihu_fast.py` 是每小时跑的入口，还在用正则版 | 定时脚本必须一起改调 `zhihu_md` |
+
+**关键口径**：`0.raw/**` 不上线（NAS 与 Pages 都 404），知乎内容只通过 `1.docs` 上线。改完 0.raw 别急着上线，先确认目标是不是 1.docs。
