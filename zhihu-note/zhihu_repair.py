@@ -25,6 +25,31 @@ RAW = os.path.join(ROOT, '0.raw/zhihu')
 CDP_URL = 'http://127.0.0.1:9223'
 
 
+_HTML_TAG_RE = re.compile(r'<[^>]+>')
+
+
+def visible_len(md):
+    """Markdown 正文的可见文本长度（用于判断内容是否缩水）。
+
+    剥离原始 HTML 标签残留、Markdown 语法符号、图片/链接的 URL 部分，
+    只留读者真正能看到的文字。
+    """
+    t = _HTML_TAG_RE.sub('', md)
+    t = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', t)          # 图片
+    # 链接 → 文字；但链接文字本身就是 URL 时不算可见内容
+    # （旧稿常把裸 URL 当链接文字，如 "[https://zhuanlan.zhihu.com/p/37058340](...)"）
+    def _link(m):
+        label = m.group(1)
+        if re.match(r'^https?://', label.strip()):
+            return ''
+        return label
+    t = re.sub(r'\[([^\]]*)\]\([^)]*\)', _link, t)
+    t = re.sub(r'https?://\S+', '', t)                        # 裸 URL
+    t = re.sub(r'[`*#>|]', '', t)
+    t = re.sub(r'\s+', '', t)
+    return len(t)
+
+
 def parse_fm(text):
     """解析 front matter，返回 dict（找不到返回空 dict）。"""
     if not text.startswith('---'):
@@ -179,38 +204,71 @@ def repair_one(page, path, verbose=True):
         return False, 'goto fail: %s' % type(e).__name__
     time.sleep(2)
 
-    html = page.evaluate('''() => {
-        const sels = ['div.RichText.Post-RichText','div.Post-RichText','div.RichContent-inner',
-                      'div.RichText','.ContentItem-content.RichContent-inner','div[data-zop-article]'];
-        for (const s of sels) {
-            const e = document.querySelector(s);
-            if (e && e.textContent.trim().length > 50) return e.innerHTML;
-        }
-        return '';
-    }''')
+    # 取整个 body，交给 zhihu_md.pick_content 在 Python 侧挑正文容器。
+    # ⚠️ 不要在浏览器端用窄选择器取 innerHTML —— 想法(pins)页和部分问答页
+    #    的容器 class 与专栏/回答不同，窄选择器会取不到（empty content）。
+    #    Python 侧的 pick_content 已覆盖所有类型且取「最长」匹配。
+    html = page.evaluate('() => document.body ? document.body.innerHTML : ""')
     if not html or len(html) < 200:
         return False, 'empty content'
 
+    # 原文已被作者删除 / 已不存在 → 本地副本是唯一来源，绝不覆盖
+    if zhihu_md.is_deleted_content(html):
+        return False, 'upstream deleted, kept local'
+
     md = zhihu_md.html_to_md(html)
-    if len(md) < 50:
+    # 门槛 50 太严 —— 想法（pins）正文常常只有一句话（20~40 字）。
+    # 真正的质量闸门是下面的「可见文本不得缩水」，这里只拦空壳。
+    if len(md.strip()) < 8:
         return False, 'too short'
     # 幂等：只有新版结构分更高（或正文更长且不更差）才写回。
     # 否则已修好的文件会被反复重抓、反复改写。
     old_body = text.split('---', 2)[-1]
     old_score = structure_score(old_body)
     new_score = structure_score(md)
-    old_remote = bool(re.search(r'!\[[^\]]*\]\(https?://', old_body))
-    new_remote = bool(re.search(r'!\[[^\]]*\]\(https?://', md))
-    improved = (new_score > old_score) or (old_remote and not new_remote) \
-        or (len(md) > len(old_body) * 1.05 and new_score >= old_score)
-    if not improved:
-        return False, 'no improvement (score %d→%d)' % (old_score, new_score)
 
-    # 图片落本地
+    # ⚠️ 图片落地必须在「改进判定」之前做。
+    #    踩过的坑：2026-12-03 图像下载在判定之后 → 排版没改进的稿子
+    #    直接被跳过，远程图永远没机会落地（线上必 404）。
     col_dir = os.path.dirname(path)
     slug = os.path.splitext(os.path.basename(path))[0]
     asset_dir = os.path.join(col_dir, slug, 'asset')
     md, img_ok, img_fail = zhihu_md.download_images(md, None, asset_dir)
+    old_remote = bool(re.search(r'!\[[^\]]*\]\(https?://', old_body))
+    new_remote = bool(re.search(r'!\[[^\]]*\]\(https?://', md))
+    # ⚠️ 护栏：正文可见文本不得显著缩水。
+    #    踩过的坑：2026-12-03 用整页 body 交给 pick_content，结果在回答页
+    #    选中了「作者栏/赞同栏」这类短容器，把 6919 字符正文覆盖成 239 字符。
+    #    正文缩水一律拒绝写回。
+    #    比较必须用「可见文本」而非原始字符数 —— 旧稿常残留原始 HTML 标签
+    #    （如 <a data-hash="48c06a8e...">），原始长度虚增好几倍，
+    #    直接比会把「HTML 残留清理」这种正确修复误判成缩水。
+    old_vis = visible_len(old_body)
+    new_vis = visible_len(md)
+    # 缩水判定要「相对 + 绝对」双阈值：
+    #   只用相对阈值会把小文件误杀（"@廖振宇:" 5 字 → "廖振宇:" 4 字也算缩水 20%），
+    #   但小文件的这种差异恰恰是「HTML 残留被清理」的正确修复。
+    #   绝对阈值 > 10 字才算真丢失（6919 → 239 这种）。
+    if new_vis < old_vis * 0.9 and (old_vis - new_vis) > 10:
+        return False, 'content shrank (%d→%d visible), rejected' % (old_vis, new_vis)
+    # 「清掉原始 HTML 残留」本身就算改进 —— 旧稿常把 <a data-hash="..."> 直接
+    # 留在正文里，页面渲染出来是一坨标签。这类稿件结构分和长度都可能不变。
+    old_raw_html = bool(_HTML_TAG_RE.search(old_body))
+    new_raw_html = bool(_HTML_TAG_RE.search(md))
+    html_cleaned = old_raw_html and not new_raw_html
+    # 链接卡标题修复：旧稿把裸 URL 当链接文字（渲染出来是一长串地址），
+    # 新稿换成正常标题 —— 结构分/长度都可能不变，但可读性明显变好。
+    def _url_labeled_links(t):
+        return set(re.findall(r'\[(https?://[^\]]*)\]\([^)]*\)', t))
+    link_title_fixed = (bool(_url_labeled_links(old_body))
+                        and not _url_labeled_links(md)
+                        and len(re.findall(r'\[[^\]]+\]\([^)]*\)', md))
+                        >= len(re.findall(r'\[[^\]]+\]\([^)]*\)', old_body)))
+    improved = (new_score > old_score) or (old_remote and not new_remote) \
+        or html_cleaned or link_title_fixed \
+        or (len(md) > len(old_body) * 1.05 and new_score >= old_score)
+    if not improved:
+        return False, 'no improvement (score %d→%d)' % (old_score, new_score)
 
     # 保留原 front matter，只换正文
     end = text.find('\n---', 3)
@@ -277,18 +335,23 @@ def main():
             if good:
                 ok += 1
                 done.add(rel)
-            elif 'no improvement' not in note and 'empty content' not in note:
+            elif 'no improvement' not in note and 'empty content' not in note \
+                    and 'upstream deleted' not in note:
                 fail += 1
                 errors[note] = errors.get(note, 0) + 1
                 print('  ✗', note)
             else:
-                # 「无改进」「取不到正文」也算处理过，避免反复重抓。
-                # （取不到正文可能是临时风控，失败原因会单独统计）
+                # 「无改进」「取不到正文」「上游已删除」也算处理过，避免反复重抓。
+                # - 无改进：已经是最好的版本
+                # - 取不到正文：可能是临时风控，失败原因单独统计
+                # - 上游已删除：本地副本是唯一来源，终态，保留原样
                 done.add(rel)
                 if 'empty content' in note:
                     fail += 1
                     errors[note] = errors.get(note, 0) + 1
                     print('  ✗', note)
+                elif 'upstream deleted' in note:
+                    print('  · 原文已被作者删除，保留本地副本')
             state['done'] = sorted(done)
             save_state(state)
             time.sleep(args.delay)

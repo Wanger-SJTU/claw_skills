@@ -71,6 +71,9 @@ CONTENT_SELECTORS = [
     '.ContentItem-content.RichContent-inner',
     'div[data-zop-article]',
     'article.Post-Main',
+    # 想法（pins）：正文容器与专栏/回答不同，
+    # 结构是 div.ContentItem.PinItem > div.RichContent-inner > span#content
+    'div.ContentItem.PinItem div.RichContent-inner',
 ]
 
 # "N 人赞同了该文章" 之类的动态文案
@@ -125,6 +128,74 @@ def pick_content(root):
     if rcs:
         return max(rcs, key=lambda t: len(t.get_text(strip=True)))
     return soup
+
+
+# 知乎已删除内容页的标志文案
+DELETED_TEXT_PATTERNS = [
+    '该内容已被作者删除',
+    '该回答已被作者删除',
+    '你似乎来到了没有知识存在的荒原',
+    '抱歉，该内容已被作者删除',
+]
+
+
+def is_deleted_content(html):
+    """判断页面是否为「原文已被作者删除 / 已不存在」。
+
+    这类页面不能拿新内容覆盖本地副本 —— 本地副本是唯一来源。
+    """
+    if not html:
+        return False
+    text = BeautifulSoup(html, 'html.parser').get_text(' ', strip=True)
+    return any(p in text for p in DELETED_TEXT_PATTERNS)
+
+
+def extract_pin(html):
+    """想法（pins）专用提取。
+
+    pins 的正文在 span#content 里；链接卡（引用另一篇文章/回答的卡片）
+    是 PinItem 下的兄弟节点，不在正文容器内 —— 只取正文会丢掉链接卡，
+    所以这里单独把它们捡回来。
+    """
+    soup = BeautifulSoup(html, 'html.parser')
+    items = soup.select('div.ContentItem.PinItem, div.PinDetail div.ContentItem')
+    if not items:
+        items = soup.select('div.PinDetail')
+    if not items:
+        return None
+    item = max(items, key=lambda t: len(t.get_text(strip=True)))
+
+    body_nodes = item.select('div.RichContent-inner') or item.select('span#content')
+    body_node = max(body_nodes, key=lambda t: len(t.get_text(strip=True))) if body_nodes else None
+    if body_node is None:
+        return None
+    md = _block(body_node)
+
+    # 链接卡：PinItem 里指向文章/回答/专栏的链接（排除作者主页与头像）。
+    # 标题在 a[data-text] 上；a.get_text() 会把「赞同数 · 评论数 · 类型」
+    # 也拼进来（"一亿个回答1852 赞同 · 156 评论文章"）—— 用 data-text 取干净标题。
+    links = []
+    for a in item.select('a[href]'):
+        href = a.get('href', '') or ''
+        if not href:
+            continue
+        if '/people/' in href or '/org/' in href:
+            continue
+        if not re.search(r'/question/|/answer/|zhuanlan|/p/\d+|/pins/', href):
+            continue
+        if href.startswith('//'):
+            href = 'https:' + href
+        text = (a.get('data-text') or '').strip()
+        if not text:
+            title_el = a.select_one('.LinkCard-title')
+            text = title_el.get_text(strip=True) if title_el else a.get_text(strip=True)
+        text = re.sub(r'\s+', ' ', text).strip()
+        if not text:
+            continue
+        links.append('[%s](%s)' % (text, href))
+    if links:
+        md = md.rstrip() + '\n\n' + '\n\n'.join(links)
+    return md.strip()
 
 
 def _clean_whitespace(text):
@@ -389,6 +460,23 @@ def _table_to_md(table):
 # 命名：md5(原 URL)[:10] + 原扩展名 —— 与 0.raw/zhihu 存量 asset 命名一致
 #（10 位 hex，不含内容 hash，因为同一 URL 可能对应不同尺寸版本）。
 
+def _is_image(data):
+    """按真实魔数判断是不是图片（各格式字节数不同，别统一用 data[:3]）。"""
+    if data[:3] == b'\xff\xd8\xff':            # JPEG
+        return True
+    if data[:4] == b'\x89PNG':                  # PNG
+        return True
+    if data[:3] == b'GIF':                      # GIF
+        return True
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':   # WebP
+        return True
+    if data[:2] == b'BM':                       # BMP
+        return True
+    if data[:4] == b'<svg' or (data[:5] == b'<?xml' and b'<svg' in data[:400]):
+        return True
+    return False
+
+
 def _asset_name(url):
     import hashlib
     base = url.split('?')[0].split('#')[0]
@@ -438,9 +526,11 @@ def download_images(md, html_soup, asset_dir, referer='https://zhuanlan.zhihu.co
                 'Referer': referer,
             })
             data = urllib.request.urlopen(req, timeout=25).read()
-            # ⚠️ 魔数长度必须对��：JPEG 是 3 字节 (\xff\xd8\xff)，
-            #    拿 data[:4] 去比 3 字节常量永远不等 → 所有图都被判失败。
-            if len(data) < 100 or data[:3] not in (b'\xff\xd8\xff', b'\x89PN', b'GIF', b'RIFF'):
+            # ⚠️ 魔数检查必须按各格式的**真实字节数**比对，不能一律用 data[:3]：
+            #    JPEG 3 字节(\xff\xd8\xff) / PNG 4 字节 / GIF 3 字节 / WebP 4 字节(RIFF....WEBP)
+            #    踩过的坑：2026-12-03 拿 data[:3] 去比 4 字节的 b'RIFF' → 永远不等
+            #    → 所有 WebP 图（知乎图床大量是 webp）被判失败，图片全下不下来。
+            if len(data) < 100 or not _is_image(data):
                 fail += 1
                 continue
             with open(path, 'wb') as f:
@@ -456,8 +546,16 @@ def html_to_md(html, drop_dynamic=True):
     if not html or not html.strip():
         return ''
     soup = BeautifulSoup(html, 'html.parser')
-    content = pick_content(soup)
-    md = _block(content)
+    # 想法（pins）走专用提取：正文 + 链接卡
+    if soup.select('div.ContentItem.PinItem, div.PinDetail'):
+        pin_md = extract_pin(html)
+        if pin_md:
+            md = pin_md
+        else:
+            md = ''
+    else:
+        content = pick_content(soup)
+        md = _block(content)
 
     # 去掉"赞同了该文章"这类动态文案（逐行判）
     if drop_dynamic:
